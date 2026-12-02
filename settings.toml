@@ -1,0 +1,29 @@
+# Configuration Pump Service
+# Toutes les valeurs peuvent être surchargées par variables d'environnement
+# préfixées par PUMP_ (ex: PUMP_PATIENT_URL, PUMP_MAX_DOSE)
+
+# Service info
+SERVICE_NAME = "Pump Service"
+SERVICE_VERSION = "1.0.0"
+
+# Patient Simulator
+PATIENT_URL = "https://patient-simulator-wbuiz4mnoq-ew.a.run.app"
+
+# HTTP Client timeouts (en secondes)
+HTTP_TIMEOUT_TOTAL = 5.0
+HTTP_TIMEOUT_CONNECT = 2.0
+HEALTH_CHECK_TIMEOUT = 2.0
+
+# Retry configuration
+RETRY_ATTEMPTS = 3
+RETRY_MULTIPLIER = 0.5
+RETRY_MIN_WAIT = 0.5
+RETRY_MAX_WAIT = 2.0
+
+# Rate limiting (action critique - 10 injections/minute max)
+RATE_LIMIT = "10/minute"
+
+# Sécurité - Dose maximale par injection (unités d'insuline)
+# Valeur pédagogique, sans valeur médicale
+# Une dose de 10U d'un coup est déjà très élevée pour un bolus correction
+MAX_DOSE = 10.0
