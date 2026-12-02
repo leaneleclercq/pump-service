@@ -27,3 +27,10 @@ RATE_LIMIT = "10/minute"
 # Valeur pédagogique, sans valeur médicale
 # Une dose de 10U d'un coup est déjà très élevée pour un bolus correction
 MAX_DOSE = 10.0
+
+# Firestore (module 5) : identifiants des commandes reçues par messages
+FIRESTORE_DATABASE = "patient-simulator-db"
+COMMANDS_COLLECTION = "pump_commands"
+
+# Âge maximal d'une commande, en minutes, compté depuis la mesure (module 5)
+MAX_COMMAND_AGE_MINUTES = 10

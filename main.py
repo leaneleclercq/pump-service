@@ -4,9 +4,12 @@ Service FastAPI pour injecter l'insuline dans le Patient Simulator.
 Pompe sans decision : ne calcule pas les doses, execute les injections demandees.
 """
 
+import base64
+import json
 import logging
 import sys
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from http import HTTPStatus
 from typing import Optional
 
@@ -14,6 +17,8 @@ import httpx
 from dynaconf import Dynaconf
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
+from google.api_core.exceptions import AlreadyExists
+from google.cloud import firestore
 from pydantic import BaseModel, Field, field_validator
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
@@ -129,19 +134,24 @@ class PatientSimulatorClient:
             min=settings.RETRY_MIN_WAIT,
             max=settings.RETRY_MAX_WAIT,
         ),
-        retry=retry_if_exception_type((httpx.TimeoutException, httpx.ConnectError)),
+        # Module 5 : nouvelle tentative seulement si la requête n'est pas partie.
+        # Après un délai dépassé pendant l'attente de la réponse (ReadTimeout),
+        # le patient a peut-être déjà injecté : on ne renvoie pas.
+        retry=retry_if_exception_type((httpx.ConnectError, httpx.ConnectTimeout)),
         before_sleep=before_sleep_log(logger, logging.WARNING),
         reraise=True,
     )
-    async def inject_insulin(self, dose: float) -> dict:
+    async def inject_insulin(self, dose: float, patient_id: Optional[str] = None) -> dict:
         """Injecte l'insuline dans le Patient Simulator."""
         logger.info("Injection demandee : %s unites vers %s/inject", dose, self.base_url)
+        params = {"patient_id": patient_id} if patient_id else None
 
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             try:
                 response = await client.post(
                     f"{self.base_url}/inject",
                     json={"dose": dose},
+                    params=params,
                 )
             except httpx.TimeoutException:
                 logger.error("Timeout lors de l'injection vers le Patient Simulator")
@@ -294,3 +304,126 @@ async def global_exception_handler(
         status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
         content={"detail": "Erreur interne du service"},
     )
+
+# ============================================================================
+# PUB/SUB PUSH (module 5) : commandes reçues sur injection-commands
+# ============================================================================
+
+db = firestore.Client(database=settings.FIRESTORE_DATABASE)
+
+
+class InjectionCommand(BaseModel):
+    """Commande d'injection publiée par l'Insulin Controller."""
+
+    command_id: str
+    patient_id: str = Field(..., pattern=r"^[A-Za-z0-9_-]{1,64}$")  # Le motif de tous les services
+    dose: float = Field(..., gt=0.0, le=settings.MAX_DOSE)
+    source: str = "auto-correction"
+    reason: str = ""
+    iob_before: float = 0.0
+    iob_after: float = 0.0
+    reading_timestamp: datetime  # Horodatage de la mesure qui a décidé la dose
+
+
+class PubSubEnvelope(BaseModel):
+    """Format du message push de Pub/Sub."""
+
+    message: dict
+    subscription: str
+
+
+def command_age_minutes(reading_timestamp: datetime) -> float:
+    """Âge d'une commande, en minutes, compté depuis la mesure."""
+    if reading_timestamp.tzinfo is None:
+        reading_timestamp = reading_timestamp.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - reading_timestamp).total_seconds() / 60
+
+
+# Réponses du patient qui prouvent que la requête a été refusée avant POST /inject :
+# 403, service fermé, et 429, limite de débit atteinte. Rien n'a été injecté.
+NOT_PROCESSED_STATUS_CODES = {HTTPStatus.FORBIDDEN, HTTPStatus.TOO_MANY_REQUESTS}
+
+
+def nothing_injected(error: Exception) -> bool:
+    """Vrai si le patient n'a certainement rien injecté : la requête n'est pas partie,
+    ou elle a été refusée avant d'être traitée."""
+    if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout)):
+        return True
+    return isinstance(error, PatientSimulatorError) and error.status_code in NOT_PROCESSED_STATUS_CODES
+
+
+@app.post("/pubsub/push")
+async def receive_injection_command(envelope: PubSubEnvelope) -> dict:
+    """Reçoit une commande d'injection poussée par Pub/Sub.
+
+    Une réponse 200 acquitte le message (Pub/Sub accepte 102, 200, 201, 202 et 204). Toute autre réponse le fait relivrer.
+    """
+    # 1. Décoder et valider la commande
+    try:
+        data = json.loads(base64.b64decode(envelope.message["data"]).decode("utf-8"))
+        command = InjectionCommand(**data)
+    except (KeyError, TypeError, ValueError) as e:
+        # Une commande invalide le restera : on la refuse et on l'acquitte
+        logger.error("SECURITE: commande refusee, illisible ou invalide: %s", e)
+        return {"status": "rejected"}
+
+    logger.info(
+        "Commande reçue via push: id=%s, patient=%s, dose=%.2f UI, source=%s",
+        command.command_id, command.patient_id, command.dose, command.source
+    )
+
+    # 2. Refuser une commande trop ancienne
+    age = command_age_minutes(command.reading_timestamp)
+    if age > settings.MAX_COMMAND_AGE_MINUTES:
+        logger.warning(
+            "Commande %s trop ancienne (%.1f min, maximum %s min) - Aucune injection",
+            command.command_id, age, settings.MAX_COMMAND_AGE_MINUTES
+        )
+        return {"status": "too_old", "command_id": command.command_id}
+
+    # 3. Réserver l'identifiant : create() échoue si le document existe déjà
+    ref = db.collection(settings.COMMANDS_COLLECTION).document(command.command_id)
+    try:
+        ref.create({
+            "patient_id": command.patient_id,
+            "dose": command.dose,
+            "status": "en_cours",
+            "received_at": datetime.now(timezone.utc),
+        })
+    except AlreadyExists:
+        previous = ref.get().to_dict()
+        if previous["status"] == "en_cours":
+            # Une autre livraison est en train d'injecter : Pub/Sub relivrera plus tard
+            logger.warning("Commande %s en cours de traitement - Relivraison demandee", command.command_id)
+            raise HTTPException(status_code=HTTPStatus.CONFLICT, detail="Commande en cours")
+        logger.warning(
+            "Commande %s deja traitee (statut %s) - Doublon acquitte, aucune injection",
+            command.command_id, previous["status"]
+        )
+        return {"status": "duplicate", "command_id": command.command_id}
+
+    # 4. Injecter, une seule fois
+    try:
+        result = await patient_client.inject_insulin(command.dose, command.patient_id)
+    except (httpx.HTTPError, PatientSimulatorError) as e:
+        if nothing_injected(e):
+            # Requête pas partie, ou refusée avant d'être traitée : on libère l'identifiant
+            ref.delete()
+            logger.error(
+                "Patient Simulator injoignable ou refus sans traitement (%s) - Commande %s liberee, relivraison demandee",
+                e, command.command_id
+            )
+            raise HTTPException(status_code=HTTPStatus.SERVICE_UNAVAILABLE, detail="Patient Simulator indisponible")
+        # Réponse perdue ou en erreur : le patient a peut-être injecté, on ne réessaie pas
+        ref.update({"status": "echec", "error": str(e)})
+        logger.error("Injection incertaine pour la commande %s, non repetee: %s", command.command_id, e)
+        return {"status": "failed", "command_id": command.command_id}
+
+    ref.update({"status": "terminee", "result": result})
+    logger.info(
+        "Injection réussie: %.2f UI (IOB: %.2f → %.2f), commande %s",
+        command.dose, command.iob_before, command.iob_after, command.command_id
+    )
+
+    # 5. Retourner 200 pour que Pub/Sub acquitte le message
+    return {"status": "executed", "command_id": command.command_id, "dose": command.dose}
